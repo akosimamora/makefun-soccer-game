@@ -9,12 +9,15 @@
 // in screenshots/ (the first by name is the cover) and run it.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
+// Or build and serve the handed-in entry in one step: `MAKEFUN_OUTPUT_DIR=out node main.ts --serve`
+// (PORT from the environment, default 8080; --port N wins; /health answers JSON).
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
@@ -174,4 +177,101 @@ function refusalReport(dir: string, root: 'game' | 'app', caps: DossierCaps, err
     ...found.map((line) => `  ${line}`),
     `(buildDossier stopped at the first it met: ${err.message})`,
   ].join('\n');
+}
+
+// ---- --serve: build the dossier, then preview the handed-in entry over HTTP ----
+// `MAKEFUN_OUTPUT_DIR=out node main.ts --serve` serves the built output directory on
+// http://localhost:$PORT (PORT from the environment, default 8080; --port N wins).
+// /health answers JSON that the entry is up and what it serves; every other path serves the
+// built files, refusing anything outside the output directory. The grader never passes
+// --serve, so its run is unchanged: build the dossier and exit. A refused dossier is never
+// served: the block below only runs when the build above succeeded.
+
+if (process.argv.includes('--serve') && process.exitCode !== 1) {
+  const args = process.argv.slice(2);
+  const portIndex = args.indexOf('--port');
+  const envPort = Number(process.env.PORT);
+  const envOk = Number.isInteger(envPort) && envPort > 0 && envPort < 65536;
+  const requested = portIndex === -1 ? (envOk ? envPort : 8080) : Number(args[portIndex + 1]);
+  const port = Number.isInteger(requested) && requested > 0 && requested < 65536 ? requested : 8080;
+  const startedAt = Date.now();
+  const root = resolve(out);
+
+  const countFiles = (dir: string): number => {
+    let total = 0;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) total += countFiles(join(dir, entry.name));
+      else if (entry.isFile()) total += 1;
+    }
+    return total;
+  };
+  let gameFiles = 0;
+  let screenshots = 0;
+  try { gameFiles = countFiles(join(root, 'game')); } catch { gameFiles = 0; }
+  try { screenshots = readdirSync(join(root, 'screenshots')).filter((n) => !n.startsWith('.')).length; } catch { screenshots = 0; }
+  const dossierOk = existsSync(join(root, 'dossier.json'));
+
+  const MIME: Record<string, string> = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.mjs': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+  };
+
+  createServer((request, response) => {
+    const url = new URL(request.url ?? '/', 'http://localhost');
+    if (url.pathname === '/health') {
+      const body = JSON.stringify({
+        status: 'ok',
+        game: 'Striker Showdown',
+        dossier: dossierOk,
+        game_files: gameFiles,
+        screenshots,
+        uptime_s: Math.floor((Date.now() - startedAt) / 1000),
+      });
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
+      response.end(body);
+      return;
+    }
+    let pathname: string;
+    try {
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      response.writeHead(400).end('bad request');
+      return;
+    }
+    // The entry's page lives at /game/: send the bare root there instead of a 404.
+    if (pathname === '/' || pathname === '/game') {
+      response.writeHead(302, { location: '/game/' });
+      response.end();
+      return;
+    }
+    if (pathname.endsWith('/')) pathname += 'index.html';
+    const file = resolve(join(root, normalize(pathname)));
+    if (file !== root && !file.startsWith(root + sep)) {
+      response.writeHead(403).end('forbidden');
+      return;
+    }
+    let size: number;
+    try {
+      const stats = statSync(file);
+      if (!stats.isFile()) throw new Error('not a file');
+      size = stats.size;
+    } catch {
+      response.writeHead(404).end('not found');
+      return;
+    }
+    response.writeHead(200, {
+      'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
+      'content-length': size,
+      'cache-control': 'no-store',
+    });
+    createReadStream(file).pipe(response);
+  }).listen(port, '127.0.0.1', () => {
+    console.log(`entry is on http://localhost:${port} (health: http://localhost:${port}/health)`);
+  });
 }
